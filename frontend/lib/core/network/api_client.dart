@@ -10,8 +10,7 @@ class ApiClient {
   // Use local server url depending on platform
   // 10.0.2.2 is the alias to host loopback interface in android emulators
   static String get baseUrl {
-    // 127.0.0.1 is used so that 'adb reverse tcp:5000 tcp:5000' works for physical devices
-    return "http://127.0.0.1:5000";
+    return "https://smart-ai-ledger.onrender.com";
   }
 
   final http.Client _client;
