@@ -1,0 +1,25 @@
+# Root .gitignore to protect secrets and ignore build files
+
+# macOS files
+.DS_Store
+
+# IDE configurations
+.idea/
+*.iml
+
+# Python Backend
+backend/venv/
+backend/.env
+backend/__pycache__/
+backend/*.json
+!backend/requirements.txt
+!backend/Dockerfile
+
+# Flutter Frontend
+frontend/build/
+frontend/.dart_tool/
+frontend/.flutter-plugins-dependencies
+frontend/.flutter-plugins
+frontend/android/key.properties
+frontend/ios/Flutter/Generated.xcconfig
+frontend/ios/Flutter/flutter_export_environment.sh
