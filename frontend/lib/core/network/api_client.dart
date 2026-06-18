@@ -30,7 +30,7 @@ class ApiClient {
           "user_id": userId,
           "message": message,
         }),
-      ).timeout(const Duration(seconds: 15));
+      ).timeout(const Duration(seconds: 60));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
@@ -55,7 +55,7 @@ class ApiClient {
         await http.MultipartFile.fromPath('audio', filePath),
       );
       
-      final streamedResponse = await request.send().timeout(const Duration(seconds: 30));
+      final streamedResponse = await request.send().timeout(const Duration(seconds: 60));
       final response = await http.Response.fromStream(streamedResponse);
       
       if (response.statusCode == 200) {
@@ -82,7 +82,7 @@ class ApiClient {
       final response = await _client.get(
         url,
         headers: {"Content-Type": "application/json"},
-      ).timeout(const Duration(seconds: 10));
+      ).timeout(const Duration(seconds: 60));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
@@ -112,7 +112,7 @@ class ApiClient {
       final response = await _client.get(
         url,
         headers: {"Content-Type": "application/json"},
-      ).timeout(const Duration(seconds: 15));
+      ).timeout(const Duration(seconds: 60));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
