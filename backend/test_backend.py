@@ -20,30 +20,32 @@ class TestInterestEngine(unittest.TestCase):
 
     def test_interest_monthly_simple(self):
         # 1 lakh (100,000) lent at 2% per month for exactly 30 days
+        now = datetime.now()
         tx = {
             "amount": 100000.0,
             "remaining_amount": 100000.0,
             "type": "lent",
             "interest_rate": 2.0,
             "interest_type": "monthly_simple",
-            "date": (datetime.now() - timedelta(days=30)).isoformat(),
+            "date": (now - timedelta(days=30)).isoformat(),
             "status": "active"
         }
-        interest = calculate_interest_for_transaction(tx)
+        interest = calculate_interest_for_transaction(tx, calculation_date=now)
         self.assertEqual(interest, 2000.0) # 100000 * 0.02 * (30/30) = 2000
 
     def test_interest_annual_simple(self):
         # 1 lakh lent at 12% per year for exactly 365 days
+        now = datetime.now()
         tx = {
             "amount": 100000.0,
             "remaining_amount": 100000.0,
             "type": "lent",
             "interest_rate": 12.0,
             "interest_type": "annual_simple",
-            "date": (datetime.now() - timedelta(days=365)).isoformat(),
+            "date": (now - timedelta(days=365)).isoformat(),
             "status": "active"
         }
-        interest = calculate_interest_for_transaction(tx)
+        interest = calculate_interest_for_transaction(tx, calculation_date=now)
         self.assertEqual(interest, 12000.0) # 100000 * 0.12 * (365/365) = 12000
 
     def test_interest_flat(self):
@@ -132,6 +134,85 @@ class TestLLMParser(unittest.TestCase):
         self.assertEqual(res["transaction"]["amount"], 50000.0)
         self.assertEqual(res["transaction"]["type"], "borrowed")
         self.assertEqual(res["transaction"]["interest_rate"], 1.0)
+
+
+class TestAuthDecorator(unittest.TestCase):
+
+    def setUp(self):
+        import sys
+        from unittest.mock import MagicMock
+        if 'flask' not in sys.modules:
+            mock_flask = MagicMock()
+            self.mock_g = type('G', (), {})()
+            self.mock_request = type('Request', (), {
+                'headers': {},
+                'method': 'GET',
+                'args': {},
+                'form': {},
+                'get_json': lambda silent=True: {}
+            })()
+            mock_flask.g = self.mock_g
+            mock_flask.request = self.mock_request
+            mock_flask.jsonify = lambda d: d
+            sys.modules['flask'] = mock_flask
+        else:
+            import flask
+            self.mock_g = flask.g
+            self.mock_request = flask.request
+
+        if 'firebase_admin.auth' not in sys.modules:
+            mock_fb = MagicMock()
+            self.mock_auth = MagicMock()
+            mock_fb.auth = self.mock_auth
+            sys.modules['firebase_admin'] = mock_fb
+            sys.modules['firebase_admin.auth'] = self.mock_auth
+        else:
+            from firebase_admin import auth as fb_auth
+            self.mock_auth = fb_auth
+
+        import auth
+        self.auth_module = auth
+
+    def test_missing_authorization_header(self):
+        self.mock_request.headers = {}
+        self.mock_request.method = 'GET'
+        self.mock_request.args = {}
+        handler = self.auth_module.require_firebase_auth(lambda: ("SUCCESS", 200))
+        resp, code = handler()
+        self.assertEqual(code, 401)
+        self.assertEqual(resp.get("error"), "Authentication required")
+
+    def test_invalid_bearer_token(self):
+        self.mock_request.headers = {"Authorization": "Bearer invalid.jwt.token"}
+        self.mock_request.method = 'GET'
+        self.mock_request.args = {}
+        self.mock_auth.verify_id_token.side_effect = Exception("Signature verification failed")
+        handler = self.auth_module.require_firebase_auth(lambda: ("SUCCESS", 200))
+        resp, code = handler()
+        self.assertEqual(code, 401)
+        self.assertEqual(resp.get("error"), "Invalid or expired authentication token")
+
+    def test_valid_token_binds_uid(self):
+        self.mock_request.headers = {"Authorization": "Bearer valid.jwt.token"}
+        self.mock_request.method = 'GET'
+        self.mock_request.args = {}
+        self.mock_auth.verify_id_token.side_effect = None
+        self.mock_auth.verify_id_token.return_value = {"uid": "merchant_alice_123"}
+        handler = self.auth_module.require_firebase_auth(lambda: ("SUCCESS", 200))
+        resp, code = handler()
+        self.assertEqual(code, 200)
+        self.assertEqual(self.mock_g.user_id, "merchant_alice_123")
+
+    def test_mismatched_identity_rejected(self):
+        self.mock_request.headers = {"Authorization": "Bearer valid.jwt.token"}
+        self.mock_request.method = 'GET'
+        self.mock_request.args = {"user_id": "victim_bob_456"}
+        self.mock_auth.verify_id_token.side_effect = None
+        self.mock_auth.verify_id_token.return_value = {"uid": "merchant_alice_123"}
+        handler = self.auth_module.require_firebase_auth(lambda: ("SUCCESS", 200))
+        resp, code = handler()
+        self.assertEqual(code, 403)
+        self.assertEqual(resp.get("error"), "Authenticated user does not match requested user")
 
 
 if __name__ == '__main__':

@@ -2,7 +2,10 @@ import os
 import json
 import logging
 import re
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 from config import Config
 
 logger = logging.getLogger(__name__)
@@ -10,10 +13,13 @@ logger = logging.getLogger(__name__)
 # Initialize OpenAI Client
 openai_client = None
 if Config.OPENAI_API_KEY:
-    try:
-        openai_client = OpenAI(api_key=Config.OPENAI_API_KEY)
-    except Exception as e:
-        logger.error(f"Failed to create OpenAI client: {e}")
+    if OpenAI is None:
+        logger.error("OPENAI_API_KEY is configured, but the 'openai' package is not installed.")
+    else:
+        try:
+            openai_client = OpenAI(api_key=Config.OPENAI_API_KEY)
+        except Exception as e:
+            logger.error(f"Failed to create OpenAI client: {e}")
 
 def query_llm_for_ledger(user_message, chat_history, ledger_context, current_time_str):
     """

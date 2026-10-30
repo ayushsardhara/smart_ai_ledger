@@ -1,11 +1,11 @@
 import logging
 from datetime import datetime
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, g
+from auth import require_firebase_auth
 from services.firebase_service import (
     save_chat_message,
     get_chat_history,
-    get_user_ledger_context,
-    add_transaction
+    get_user_ledger_context
 )
 from services.llm_service import query_llm_for_ledger
 
@@ -13,17 +13,18 @@ logger = logging.getLogger(__name__)
 chat_bp = Blueprint('chat', __name__)
 
 @chat_bp.route('/api/chat', methods=['POST'])
+@require_firebase_auth
 def handle_chat_message():
     """
     Core API endpoint to receive chat messages, run AI intent parsing, 
     write transactions to Firestore if applicable, and return responses.
     """
     data = request.get_json() or {}
-    user_id = data.get('user_id')
+    user_id = g.user_id
     message = data.get('message')
-    
-    if not user_id or not message:
-        return jsonify({"error": "Missing user_id or message parameters"}), 400
+
+    if not message:
+        return jsonify({"error": "Missing message parameter"}), 400
         
     try:
         # 1. Fetch Chat History
@@ -43,16 +44,14 @@ def handle_chat_message():
             current_time_str=current_time_str
         )
         
-        # 5. Process Transaction Logging if Intent fits & complete
+        # 5. Never mutate financial records during AI parsing.
+        # The client receives a draft and writes it only after explicit user acceptance.
         tx_id = None
         if parsed_result.get('intent') == 'add_transaction' and parsed_result.get('is_complete') is True:
             tx_data = parsed_result.get('transaction')
             if tx_data:
-                # Add to database
-                tx_id = add_transaction(user_id, tx_data)
-                logger.info(f"Transaction registered successfully! Doc ID: {tx_id}")
-                parsed_result['transaction']['id'] = tx_id
-                
+                tx_data['status'] = 'pending'
+
         # 6. Save User & AI messages to Chat History
         save_chat_message(user_id, 'user', message)
         save_chat_message(user_id, 'ai', parsed_result.get('ai_response'))

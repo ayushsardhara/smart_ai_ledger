@@ -1,9 +1,13 @@
 import os
 import logging
 from flask import Blueprint, request, jsonify
+from auth import require_firebase_auth
 from werkzeug.utils import secure_filename
 from config import Config
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 logger = logging.getLogger(__name__)
 voice_bp = Blueprint('voice', __name__)
@@ -17,6 +21,7 @@ if Config.OPENAI_API_KEY:
         logger.error(f"Failed to initialize OpenAI client inside voice routes: {e}")
 
 @voice_bp.route('/api/transcribe', methods=['POST'])
+@require_firebase_auth
 def transcribe_audio():
     """
     Accepts multipart audio file upload, transcribes it using 

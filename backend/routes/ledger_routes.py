@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, g
+from auth import require_firebase_auth
 from config import db
 from services.firebase_service import add_repayment, add_loan
 from services.interest_service import calculate_party_summary, generate_yearly_ledger_report
@@ -41,13 +42,12 @@ def fetch_all_user_payments(user_id):
         return []
 
 @ledger_bp.route('/api/ledger/summary', methods=['GET'])
+@require_firebase_auth
 def get_ledger_summary():
     """
     Exposes global financial aggregates (receivable, payable, monthly interest, net balance).
     """
-    user_id = request.args.get('user_id')
-    if not user_id:
-        return jsonify({"error": "Missing user_id parameter"}), 400
+    user_id = g.user_id
         
     try:
         loans = fetch_all_user_loans(user_id)
@@ -68,14 +68,13 @@ def get_ledger_summary():
         return jsonify({"error": str(e)}), 500
 
 @ledger_bp.route('/api/ledger/yearly-report', methods=['GET'])
+@require_firebase_auth
 def get_yearly_report():
     """
     Exposes ledger data organized chronologically by calendar year,
     detailing lent/borrowed principals and interest earnings per year.
     """
-    user_id = request.args.get('user_id')
-    if not user_id:
-        return jsonify({"error": "Missing user_id parameter"}), 400
+    user_id = g.user_id
         
     try:
         loans = fetch_all_user_loans(user_id)
@@ -109,20 +108,21 @@ def get_yearly_report():
         return jsonify({"error": str(e)}), 500
 
 @ledger_bp.route('/api/ledger/repayment', methods=['POST'])
+@require_firebase_auth
 def post_repayment():
     """
     Creates a new manual repayment transaction allocating cash back to a specific loan.
     """
     data = request.get_json() or {}
-    user_id = data.get('user_id')
+    user_id = g.user_id
     loan_id = data.get('loan_id')
     party_id = data.get('party_id')
     amount = data.get('amount')
     notes = data.get('notes', 'Manual Repayment')
     payment_date = data.get('payment_date')
     
-    if not user_id or not loan_id or not party_id or amount is None:
-        return jsonify({"error": "Missing required fields (user_id, loan_id, party_id, amount)"}), 400
+    if not loan_id or not party_id or amount is None:
+        return jsonify({"error": "Missing required fields (loan_id, party_id, amount)"}), 400
         
     try:
         payment_payload = {
@@ -143,12 +143,13 @@ def post_repayment():
         return jsonify({"error": str(e)}), 500
 
 @ledger_bp.route('/api/ledger/loan', methods=['POST'])
+@require_firebase_auth
 def post_loan():
     """
     Manually creates a new loan.
     """
     data = request.get_json() or {}
-    user_id = data.get('user_id')
+    user_id = g.user_id
     person = data.get('person') # party name
     amount = data.get('amount')
     interest_rate = data.get('interest_rate', 0.0)
@@ -158,8 +159,8 @@ def post_loan():
     date = data.get('date')
     due_date = data.get('due_date')
     
-    if not user_id or not person or amount is None:
-        return jsonify({"error": "Missing required fields (user_id, person, amount)"}), 400
+    if not person or amount is None:
+        return jsonify({"error": "Missing required fields (person, amount)"}), 400
         
     try:
         loan_payload = {

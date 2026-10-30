@@ -2,9 +2,13 @@ import os
 import logging
 import base64
 from flask import Blueprint, request, jsonify
+from auth import require_firebase_auth
 from werkzeug.utils import secure_filename
 from config import Config
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 logger = logging.getLogger(__name__)
 ocr_bp = Blueprint('ocr', __name__)
@@ -18,6 +22,7 @@ if Config.OPENAI_API_KEY:
         logger.error(f"Failed to initialize OpenAI client inside OCR routes: {e}")
 
 @ocr_bp.route('/api/ocr/import', methods=['POST'])
+@require_firebase_auth
 def import_diary_photo():
     """
     Accepts diary photo upload, uses GPT-4o Vision API to extract structured

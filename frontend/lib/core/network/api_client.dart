@@ -1,7 +1,7 @@
 import 'dart:convert';
-import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 final apiClientProvider = Provider<ApiClient>((ref) => ApiClient());
@@ -17,6 +17,21 @@ class ApiClient {
 
   ApiClient({http.Client? client}) : _client = client ?? http.Client();
 
+  Future<Map<String, String>> _authenticatedHeaders() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      throw StateError('Sign in is required to use Smart Ledger services.');
+    }
+    final token = await user.getIdToken();
+    if (token == null || token.isEmpty) {
+      throw StateError('Unable to obtain a Firebase authentication token.');
+    }
+    return {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer $token',
+    };
+  }
+
   /// POST /api/chat
   /// Sends conversational message, parses it, executes backend database logs,
   /// and returns structured JSON response.
@@ -25,7 +40,7 @@ class ApiClient {
     try {
       final response = await _client.post(
         url,
-        headers: {"Content-Type": "application/json"},
+        headers: await _authenticatedHeaders(),
         body: jsonEncode({
           "user_id": userId,
           "message": message,
@@ -34,13 +49,15 @@ class ApiClient {
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        throw StateError('Authentication failed. Please sign in again.');
       } else {
         throw Exception("Server returned error: ${response.statusCode}\n${response.body}");
       }
     } catch (e) {
       debugPrint("ApiClient sendChatMessage error: $e");
-      
-      // Return a simulated/mock offline fallback if connection fails so the UI continues working
+      if (e is StateError) rethrow;
+      // Return an offline draft only for connectivity/service failures.
       return _generateOfflineFallback(message);
     }
   }
@@ -51,6 +68,11 @@ class ApiClient {
     final url = Uri.parse("$baseUrl/api/transcribe");
     try {
       final request = http.MultipartRequest('POST', url);
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) throw StateError('Sign in is required to transcribe audio.');
+      final token = await user.getIdToken();
+      if (token == null || token.isEmpty) throw StateError('Unable to obtain a Firebase authentication token.');
+      request.headers['Authorization'] = 'Bearer $token';
       request.files.add(
         await http.MultipartFile.fromPath('audio', filePath),
       );
@@ -65,12 +87,15 @@ class ApiClient {
         } else {
           throw Exception(data['error'] ?? "Unknown transcription error");
         }
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        throw StateError('Authentication failed. Please sign in again.');
       } else {
         throw Exception("Server returned error: ${response.statusCode}\n${response.body}");
       }
     } catch (e) {
       debugPrint("ApiClient uploadAudioFile error: $e");
-      // Return a standard mock/offline fallback transcript if backend connection fails
+      if (e is StateError) rethrow;
+      // Return a standard mock/offline fallback transcript only for service failures.
       return "Ramesh Bhai ne 2 lakh aapya 3 taka vyaj par";
     }
   }
@@ -81,17 +106,20 @@ class ApiClient {
     try {
       final response = await _client.get(
         url,
-        headers: {"Content-Type": "application/json"},
+        headers: await _authenticatedHeaders(),
       ).timeout(const Duration(seconds: 60));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        throw StateError('Authentication failed. Please sign in again.');
       } else {
         throw Exception("Server returned error: ${response.statusCode}");
       }
     } catch (e) {
       debugPrint("ApiClient getLedgerSummary error: $e");
-      // Return empty defaults to avoid UI crash
+      if (e is StateError) rethrow;
+      // Return empty defaults only for service/connectivity failures.
       return {
         "receivable_principal": 0.0,
         "payable_principal": 0.0,
@@ -111,16 +139,19 @@ class ApiClient {
     try {
       final response = await _client.get(
         url,
-        headers: {"Content-Type": "application/json"},
+        headers: await _authenticatedHeaders(),
       ).timeout(const Duration(seconds: 60));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        throw StateError('Authentication failed. Please sign in again.');
       } else {
         throw Exception("Server returned error: ${response.statusCode}");
       }
     } catch (e) {
       debugPrint("ApiClient getYearlyReport error: $e");
+      if (e is StateError) rethrow;
       return {};
     }
   }

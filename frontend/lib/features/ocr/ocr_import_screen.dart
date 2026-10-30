@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
@@ -101,6 +102,11 @@ class _OcrImportScreenState extends ConsumerState<OcrImportScreen> with SingleTi
 
     try {
       var request = http.MultipartRequest('POST', Uri.parse('$baseUrl/api/ocr/import'));
+      final firebaseUser = FirebaseAuth.instance.currentUser;
+      if (firebaseUser == null) throw StateError('Sign in is required to import a ledger image.');
+      final idToken = await firebaseUser.getIdToken();
+      if (idToken == null || idToken.isEmpty) throw StateError('Unable to obtain a Firebase authentication token.');
+      request.headers['Authorization'] = 'Bearer $idToken';
       request.fields['user_id'] = userId;
       request.files.add(
         http.MultipartFile.fromBytes(
@@ -131,12 +137,18 @@ class _OcrImportScreenState extends ConsumerState<OcrImportScreen> with SingleTi
             _showResults = true;
           });
         }
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        throw StateError('Authentication failed. Please sign in again.');
       } else {
         throw Exception("Server returned error: ${response.statusCode}");
       }
     } catch (e) {
-      // Local fallback in case backend is offline
-      if (mounted) {
+      // Do not disguise authentication failures as successful mock OCR results.
+      if (mounted && e is StateError) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message.toString())),
+        );
+      } else if (mounted) {
         _applyLocalFallback(preset);
       }
     } finally {

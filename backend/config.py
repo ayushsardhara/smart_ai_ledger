@@ -1,7 +1,11 @@
 import os
 import json
 import logging
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 import firebase_admin
 from firebase_admin import credentials, firestore
 
@@ -12,8 +16,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Load local environment variables
-load_dotenv()
+# Environment variables loaded
 
 class Config:
     PORT = int(os.getenv("PORT", 5000))

@@ -482,6 +482,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             duration: Duration(seconds: 2),
                           ),
                         );
+                      }).catchError((err) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(err.toString().replaceAll("Exception: ", "").replaceAll("StateError: ", "").replaceAll("ArgumentError: ", "")),
+                            backgroundColor: Colors.redAccent,
+                            duration: const Duration(seconds: 4),
+                          ),
+                        );
                       });
                     },
                     style: ElevatedButton.styleFrom(

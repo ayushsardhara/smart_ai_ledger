@@ -328,6 +328,46 @@ class FirestoreService {
     });
   }
 
+  /// HELPER: Find party by name (case-insensitive)
+  Future<Party?> findPartyByName(String userId, String partyName) async {
+    final cleanName = partyName.trim().toLowerCase();
+    if (_useMockMode) {
+      final idx = _mockParties.indexWhere((p) => p.name.trim().toLowerCase() == cleanName);
+      return idx != -1 ? _mockParties[idx] : null;
+    }
+    final partiesCollection = _firestore.collection('users').doc(userId).collection('parties');
+    final query = await partiesCollection.where('name', isEqualTo: partyName.trim()).limit(1).get();
+    if (query.docs.isNotEmpty) {
+      return Party.fromFirestore(query.docs.first);
+    }
+    // Case-insensitive fallback
+    final allDocs = await partiesCollection.get();
+    for (final doc in allDocs.docs) {
+      final data = doc.data() as Map<String, dynamic>;
+      if ((data['name'] ?? '').toString().trim().toLowerCase() == cleanName) {
+        return Party.fromFirestore(doc);
+      }
+    }
+    return null;
+  }
+
+  /// HELPER: Get active loans for a party
+  Future<List<Loan>> getActiveLoansForParty(String userId, String partyId) async {
+    if (_useMockMode) {
+      final active = _mockLoans.where((l) => l.partyId == partyId && l.isActive).toList();
+      active.sort((a, b) => a.startDate.compareTo(b.startDate));
+      return active;
+    }
+    final loansCollection = _firestore.collection('users').doc(userId).collection('loans');
+    final query = await loansCollection
+        .where('party_id', isEqualTo: partyId)
+        .where('status', isEqualTo: 'active')
+        .get();
+    final loans = query.docs.map((doc) => Loan.fromFirestore(doc)).toList();
+    loans.sort((a, b) => a.startDate.compareTo(b.startDate));
+    return loans;
+  }
+
   /// METHOD: Save new Loan document
   Future<String> addLoan(String userId, Loan loan, String partyName, {String? partyPhone}) async {
     final loanId = const Uuid().v4();

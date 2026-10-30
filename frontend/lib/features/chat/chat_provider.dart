@@ -3,6 +3,7 @@ import 'package:uuid/uuid.dart';
 import '../../core/network/api_client.dart';
 import '../../models/chat_message.dart';
 import '../../models/loan.dart';
+import '../../models/payment.dart';
 import '../../core/services/firestore_service.dart';
 import '../auth/auth_provider.dart';
 import '../dashboard/dashboard_provider.dart';
@@ -129,46 +130,112 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _loadInitialGreeting();
   }
 
-  /// Confirms a pending transaction, writing it to Firestore if it was created offline
+  /// Confirms a pending transaction, validating draft details and routing correctly between Loan vs Repayment
   Future<void> confirmTransaction(String messageId) async {
     final messageIdx = state.messages.indexWhere((m) => m.id == messageId);
     if (messageIdx == -1 || state.messages[messageIdx].transactionData == null) return;
     
     final msg = state.messages[messageIdx];
     final tx = msg.transactionData!;
-    final userId = _ref.read(authServiceProvider).currentUserId ?? "anonymous_user";
+    final userId = _ref.read(authServiceProvider).currentUserId;
+    if (userId == null || userId.isEmpty) {
+      throw StateError("You must be signed in to confirm a transaction.");
+    }
     
     String? finalTxId = tx['id'] ?? tx['transaction_id'];
     
-    // If it has no ID, it means it was parsed offline/mock and not saved yet
+    // If it has no ID, it means it is a pending draft and must be validated & committed
     if (finalTxId == null) {
-      final name = tx['person'] ?? 'Unknown Party';
-      final amount = (tx['amount'] ?? 0.0).toDouble();
-      final type = tx['type'] ?? tx['transaction_type'] ?? 'lent';
-      final rate = (tx['interest_rate'] ?? 0.0).toDouble();
-      final interestType = tx['interest_type'] ?? (rate > 0 ? "monthly_simple" : "flat");
+      final rawType = (tx['type'] ?? tx['transaction_type'] ?? 'lent').toString().toLowerCase().trim();
+      final name = (tx['person'] ?? '').toString().trim();
+      final amount = (tx['amount'] is num)
+          ? (tx['amount'] as num).toDouble()
+          : double.tryParse(tx['amount']?.toString() ?? '0') ?? 0.0;
       
+      // Validation: Incomplete or unsupported draft
+      if (name.isEmpty || name.toLowerCase() == 'unknown' || name.toLowerCase() == 'unknown party') {
+        throw ArgumentError("Customer name is missing or invalid. Please edit or re-state the transaction.");
+      }
+      if (amount <= 0.0) {
+        throw ArgumentError("Transaction amount must be greater than zero.");
+      }
+
+      final FirestoreService firestoreService = _ref.read(firestoreServiceProvider);
       final now = DateTime.now();
-      
-      final newLoan = Loan(
-        loanId: '',
-        partyId: '',
-        type: type,
-        principal: amount,
-        remainingPrincipal: amount,
-        interestRate: rate,
-        interestType: interestType,
-        startDate: now,
-        dueDate: now.add(const Duration(days: 30)),
-        status: 'active',
-        notes: tx['notes'] ?? 'Added from Offline AI transcription',
-        createdAt: now,
-      );
-      
-      try {
-        finalTxId = await _ref.read(firestoreServiceProvider).addLoan(userId, newLoan, name);
-      } catch (e) {
-        print("Failed to save offline parsed loan: $e");
+
+      DateTime txDate = now;
+      if (tx['date'] != null && tx['date'].toString().isNotEmpty) {
+        try {
+          txDate = DateTime.parse(tx['date'].toString());
+        } catch (_) {}
+      }
+
+      if (rawType == 'repayment' || rawType == 'payment' || rawType == 'return' || rawType == 'paid_back') {
+        // B. REPAYMENT FLOW
+        final party = await firestoreService.findPartyByName(userId, name);
+        if (party == null) {
+          throw StateError("Customer '$name' does not exist in your records. Repayments can only be allocated to existing customers with active loans.");
+        }
+
+        final activeLoans = await firestoreService.getActiveLoansForParty(userId, party.id);
+        if (activeLoans.isEmpty) {
+          throw StateError("No active loans found for '$name' to apply this repayment of INR ${amount.toStringAsFixed(2)}.");
+        }
+
+        // Resolve target loan (oldest active loan, or match loan_id if specified in draft)
+        Loan targetLoan = activeLoans.first;
+        if (tx['loan_id'] != null) {
+          final specified = activeLoans.firstWhere((l) => l.loanId == tx['loan_id'], orElse: () => targetLoan);
+          targetLoan = specified;
+        }
+
+        final payment = Payment(
+          paymentId: '',
+          loanId: targetLoan.loanId,
+          partyId: party.id,
+          amount: amount,
+          paymentDate: txDate,
+          paymentType: 'repayment',
+          notes: tx['notes']?.toString() ?? 'Repayment recorded via AI chat',
+          createdAt: now,
+        );
+
+        finalTxId = await firestoreService.addRepayment(userId, payment);
+      } else if (rawType == 'lent' || rawType == 'borrowed') {
+        // A. NEW LOAN FLOW
+        final rate = (tx['interest_rate'] is num)
+            ? (tx['interest_rate'] as num).toDouble()
+            : double.tryParse(tx['interest_rate']?.toString() ?? '0') ?? 0.0;
+        final interestType = tx['interest_type']?.toString() ?? (rate > 0 ? "monthly_simple" : "flat");
+
+        DateTime? dueDate;
+        if (tx['due_date'] != null && tx['due_date'].toString().isNotEmpty) {
+          try {
+            dueDate = DateTime.parse(tx['due_date'].toString());
+          } catch (_) {}
+        } else {
+          dueDate = txDate.add(const Duration(days: 30));
+        }
+
+        final newLoan = Loan(
+          loanId: '',
+          partyId: '',
+          type: rawType,
+          principal: amount,
+          remainingPrincipal: amount,
+          interestRate: rate,
+          interestType: interestType,
+          startDate: txDate,
+          dueDate: dueDate,
+          status: 'active',
+          notes: tx['notes']?.toString() ?? 'Recorded via AI chat',
+          createdAt: now,
+        );
+
+        finalTxId = await firestoreService.addLoan(userId, newLoan, name);
+      } else {
+        // C. Unsupported draft type
+        throw UnsupportedError("Unsupported transaction type '$rawType'. Supported types are 'lent', 'borrowed', or 'repayment'.");
       }
     }
     
@@ -201,7 +268,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _ref.invalidate(partiesStreamProvider);
   }
 
-  /// Rejects a pending transaction, deleting it from Firestore if it was created online
+  /// Rejects a pending transaction. If the transaction was never persisted (standard draft), no DB delete is needed.
   Future<void> rejectTransaction(String userId, String messageId) async {
     final messageIdx = state.messages.indexWhere((m) => m.id == messageId);
     if (messageIdx == -1 || state.messages[messageIdx].transactionData == null) return;
@@ -215,7 +282,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
       try {
         await _ref.read(firestoreServiceProvider).revertTransaction(userId, txId, type);
       } catch (e) {
-        print("Failed to revert transaction from Firestore: $e");
+        // Log reversal failure
       }
     }
     
