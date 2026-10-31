@@ -11,10 +11,18 @@ def calculate_days_between(date1, date2):
         date2 = date2.date()
     return (date2 - date1).days
 
-def calculate_interest_for_loan(loan, payments, calculation_date=None):
+def calculate_interest_for_loan(loan, payments, calculation_date=None, reversals=None, reversed_payment_ids=None):
     """
     Calculates interest accrued for a single loan up to calculation_date,
-    taking into account the chronological sequence of payments (reducing principal).
+    taking into account the chronological sequence of repayments (reducing principal)
+    and reversals (restoring principal).
+
+    Chronological timeline semantics:
+    - A repayment reduces principal from its effective payment date.
+    - A reversal restores principal from its effective reversal date.
+    - Repayments and reversals are processed in chronological order.
+    - If a repayment and its reversal occur on the same date, repayment reduces first
+      and reversal restores second (net 0 interest impact for that day).
     
     loan parameter structure:
     {
@@ -24,19 +32,34 @@ def calculate_interest_for_loan(loan, payments, calculation_date=None):
         "interest_rate": float,       # percentage
         "interest_type": "monthly_simple" | "annual_simple" | "flat",
         "start_date": datetime / string (ISO format) or "date",
-        "status": "active" | "closed"
+        "status": "active" | "closed" | "reversed"
     }
     
     payments: list of payment dictionaries:
     [
         {
             "amount": float,
-            "payment_date": datetime / string (ISO format) or "date"
+            "payment_date": datetime / string (ISO format) or "date",
+            "is_reversed": bool (optional)
+        }
+    ]
+
+    reversals: optional list or dict of reversal dictionaries:
+    [
+        {
+            "amount": float,
+            "reversal_date": datetime / string (ISO format) or "date",
+            "original_transaction_id": str,
+            "loan_id": str
         }
     ]
     """
     status = loan.get("status", "active")
-    start_date = loan.get("start_date") or loan.get("date")
+    # If the loan itself is reversed or voided, it accrues zero interest.
+    if status == "reversed" or loan.get("is_reversed") is True:
+        return 0.0
+
+    start_date = loan.get("start_date") or loan.get("date") or loan.get("created_at")
     if isinstance(start_date, str):
         try:
             start_date = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
@@ -51,32 +74,13 @@ def calculate_interest_for_loan(loan, payments, calculation_date=None):
         except ValueError:
             calculation_date = datetime.strptime(calculation_date[:10], "%Y-%m-%d")
 
-    # Sort payments chronologically
-    valid_payments = []
-    for pm in payments:
-        pm_date = pm.get("payment_date") or pm.get("date") or pm.get("created_at")
-        if isinstance(pm_date, str):
-            try:
-                pm_date = datetime.fromisoformat(pm_date.replace("Z", "+00:00"))
-            except ValueError:
-                pm_date = datetime.strptime(pm_date[:10], "%Y-%m-%d")
-        
-        # Check if the payment date has tzinfo, if so strip or make start_date/calculation_date tz-aware.
-        # Let's make all datetimes naive to prevent tz-naive and tz-aware comparison errors.
-        if pm_date and pm_date.tzinfo:
-            pm_date = pm_date.replace(tzinfo=None)
-            
-        valid_payments.append({
-            "amount": float(pm.get("amount", 0)),
-            "date": pm_date
-        })
-        
+    if not start_date:
+        start_date = calculation_date
+
     if start_date and start_date.tzinfo:
         start_date = start_date.replace(tzinfo=None)
     if calculation_date and calculation_date.tzinfo:
         calculation_date = calculation_date.replace(tzinfo=None)
-        
-    valid_payments.sort(key=lambda x: x["date"])
 
     rate = float(loan.get("interest_rate", 0.0))
     interest_type = loan.get("interest_type", "monthly_simple")
@@ -87,19 +91,89 @@ def calculate_interest_for_loan(loan, payments, calculation_date=None):
         interest = initial_principal * (rate / 100.0)
         return round(interest, 2)
 
+    # 1. Collect timeline events
+    timeline_events = []
+    loan_id = loan.get("id") or loan.get("loan_id")
+
+    # Process reversals
+    rev_orig_ids = set()
+    reversals_list = []
+    if isinstance(reversals, dict):
+        reversals_list = reversals.get(loan_id, [])
+    elif isinstance(reversals, (list, tuple)):
+        reversals_list = [r for r in reversals if not r.get("loan_id") or r.get("loan_id") == loan_id]
+
+    for rev in reversals_list:
+        orig_id = rev.get("original_transaction_id")
+        if orig_id:
+            rev_orig_ids.add(orig_id)
+
+        rev_date = rev.get("reversal_date") or rev.get("date") or rev.get("created_at")
+        if isinstance(rev_date, str):
+            try:
+                rev_date = datetime.fromisoformat(rev_date.replace("Z", "+00:00"))
+            except ValueError:
+                rev_date = datetime.strptime(rev_date[:10], "%Y-%m-%d")
+        if rev_date and rev_date.tzinfo:
+            rev_date = rev_date.replace(tzinfo=None)
+
+        timeline_events.append({
+            "type": "reversal",
+            "amount": float(rev.get("amount", 0)),
+            "date": rev_date,
+            "original_id": orig_id
+        })
+
+    # Process payments
+    rev_id_set = set(reversed_payment_ids or [])
+    for pm in payments:
+        pm_id = pm.get("id") or pm.get("payment_id")
+        # Legacy fallback: if payment is flagged reversed and no separate reversal event exists,
+        # treat as voided retroactively
+        if (pm.get("is_reversed") is True or pm.get("reversed") is True) and (not pm_id or pm_id not in rev_orig_ids):
+            continue
+        # If passed in legacy reversed_payment_ids without matching reversal event
+        if pm_id and pm_id in rev_id_set and pm_id not in rev_orig_ids:
+            continue
+
+        pm_date = pm.get("payment_date") or pm.get("date") or pm.get("created_at")
+        if isinstance(pm_date, str):
+            try:
+                pm_date = datetime.fromisoformat(pm_date.replace("Z", "+00:00"))
+            except ValueError:
+                pm_date = datetime.strptime(pm_date[:10], "%Y-%m-%d")
+        if pm_date and pm_date.tzinfo:
+            pm_date = pm_date.replace(tzinfo=None)
+
+        timeline_events.append({
+            "type": "repayment",
+            "amount": float(pm.get("amount", 0)),
+            "date": pm_date,
+            "id": pm_id
+        })
+
+    # Sort events chronologically.
+    # On the same date: repayments (order 0) precede reversals (order 1).
+    timeline_events.sort(key=lambda x: (x["date"], 0 if x["type"] == "repayment" else 1))
+
     total_interest = 0.0
     current_date = start_date
     current_principal = initial_principal
 
-    for pm in valid_payments:
-        pm_date = pm["date"]
-        # Only consider payments after the start date and up to calculation date
-        if pm_date < start_date:
+    for ev in timeline_events:
+        ev_date = ev["date"]
+        if ev_date < start_date:
+            if ev["type"] == "repayment":
+                current_principal -= ev["amount"]
+            elif ev["type"] == "reversal":
+                current_principal += ev["amount"]
+            current_principal = max(0.0, min(initial_principal, current_principal))
             continue
-        if pm_date > calculation_date:
+
+        if ev_date > calculation_date:
             break
-            
-        days_elapsed = calculate_days_between(current_date, pm_date)
+
+        days_elapsed = calculate_days_between(current_date, ev_date)
         if days_elapsed > 0 and current_principal > 0:
             if interest_type == "monthly_simple":
                 interval_interest = current_principal * (rate / 100.0) * (days_elapsed / 30.0)
@@ -109,12 +183,18 @@ def calculate_interest_for_loan(loan, payments, calculation_date=None):
                 interval_interest = 0.0
             total_interest += interval_interest
 
-        current_date = pm_date
-        current_principal -= pm["amount"]
+        current_date = ev_date
+        if ev["type"] == "repayment":
+            current_principal -= ev["amount"]
+        elif ev["type"] == "reversal":
+            current_principal += ev["amount"]
+
         if current_principal < 0:
             current_principal = 0.0
+        if current_principal > initial_principal:
+            current_principal = initial_principal
 
-    # Calculate interest for the final interval from last payment to calculation_date
+    # Calculate interest for the final interval from last event to calculation_date
     if calculation_date > current_date and current_principal > 0:
         days_elapsed = calculate_days_between(current_date, calculation_date)
         if days_elapsed > 0:
@@ -169,10 +249,11 @@ def calculate_party_summary_legacy(transactions, calculation_date=None):
         "total_payable": round(total_payable_principal + total_payable_interest, 2)
     }
 
-def calculate_party_summary(loans, payments_by_loan=None, calculation_date=None):
+def calculate_party_summary(loans, payments_by_loan=None, calculation_date=None, reversals_by_loan=None, reversed_payment_ids=None):
     """
     Calculates running balance, receivable/payable principal/interest, etc. over split loan entities.
     Falls back to legacy transactions list parsing if payments_by_loan is not a dictionary.
+    Excludes reversed loans and accounts for repayments and reversals chronologically.
     """
     if not isinstance(payments_by_loan, dict):
         # Fallback to legacy transactions list calculation
@@ -189,13 +270,24 @@ def calculate_party_summary(loans, payments_by_loan=None, calculation_date=None)
     total_payable_interest = 0.0
     
     for loan in loans:
+        # Exclude reversed loans
+        if loan.get("status") == "reversed" or loan.get("is_reversed") is True:
+            continue
+
         loan_id = loan.get("id") or loan.get("loan_id")
         loan_type = loan.get("type", "lent")
         remaining = float(loan.get("remaining_principal", loan.get("principal", 0)))
         
-        # Fetch repayments for this loan
+        # Fetch repayments and reversals for this loan
         loan_payments = payments_by_loan.get(loan_id, [])
-        interest = calculate_interest_for_loan(loan, loan_payments, calculation_date)
+        loan_reversals = reversals_by_loan.get(loan_id, []) if isinstance(reversals_by_loan, dict) else []
+        interest = calculate_interest_for_loan(
+            loan,
+            loan_payments,
+            calculation_date,
+            reversals=loan_reversals,
+            reversed_payment_ids=reversed_payment_ids
+        )
         
         if loan_type == "lent":
             total_receivable_principal += remaining
@@ -279,10 +371,11 @@ def generate_yearly_ledger_report_legacy(transactions, calculation_date=None):
         
     return yearly_data
 
-def generate_yearly_ledger_report(loans, payments_by_loan=None, calculation_date=None):
+def generate_yearly_ledger_report(loans, payments_by_loan=None, calculation_date=None, reversals_by_loan=None, reversed_payment_ids=None):
     """
     Groups loan history and interest aggregates by calendar year of the loan start date.
     Falls back to legacy transactions list parsing if payments_by_loan is not a dictionary.
+    Excludes reversed loans and accounts for repayments and reversals chronologically.
     """
     if not isinstance(payments_by_loan, dict):
         c_date = payments_by_loan if isinstance(payments_by_loan, (datetime, str)) else calculation_date
@@ -294,6 +387,9 @@ def generate_yearly_ledger_report(loans, payments_by_loan=None, calculation_date
     yearly_data = {}
     
     for loan in loans:
+        if loan.get("status") == "reversed" or loan.get("is_reversed") is True:
+            continue
+
         start_date = loan.get("start_date") or loan.get("date")
         if isinstance(start_date, str):
             try:
@@ -322,7 +418,14 @@ def generate_yearly_ledger_report(loans, payments_by_loan=None, calculation_date
         loan_id = loan.get("id") or loan.get("loan_id")
         
         loan_payments = payments_by_loan.get(loan_id, [])
-        interest = calculate_interest_for_loan(loan, loan_payments, calculation_date)
+        loan_reversals = reversals_by_loan.get(loan_id, []) if isinstance(reversals_by_loan, dict) else []
+        interest = calculate_interest_for_loan(
+            loan,
+            loan_payments,
+            calculation_date,
+            reversals=loan_reversals,
+            reversed_payment_ids=reversed_payment_ids
+        )
         
         # Serialize dates for JSON output compatibility
         loan_copy = loan.copy()

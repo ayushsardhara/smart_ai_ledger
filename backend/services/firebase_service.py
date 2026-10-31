@@ -367,15 +367,33 @@ def get_user_ledger_context(user_id):
         parties_ref = db.collection('users').document(user_id).collection('parties')
         parties = [doc.to_dict() for doc in parties_ref.stream()]
         
-        # 2. Fetch Loans
+        # 2. Fetch Loans (excluding reversed loans)
         loans_ref = db.collection('users').document(user_id).collection('loans')
         loans = []
         for doc in loans_ref.stream():
             ld = doc.to_dict()
             ld['id'] = doc.id
+            if ld.get('status') == 'reversed' or ld.get('is_reversed') is True:
+                continue
             loans.append(ld)
             
-        # 3. Fetch Payments
+        # 3. Fetch Payments and Reversals for chronological accounting
+        revs_ref = db.collection('users').document(user_id).collection('reversals')
+        reversals = []
+        try:
+            for rdoc in revs_ref.stream():
+                rdata = rdoc.to_dict()
+                rdata['id'] = rdoc.id
+                reversals.append(rdata)
+        except Exception:
+            pass
+
+        reversals_by_loan = {}
+        for rev in reversals:
+            l_id = rev.get('loan_id')
+            if l_id:
+                reversals_by_loan.setdefault(l_id, []).append(rev)
+
         payments_ref = db.collection('users').document(user_id).collection('payments')
         payments = []
         for doc in payments_ref.stream():
@@ -391,8 +409,8 @@ def get_user_ledger_context(user_id):
                 payments_by_loan[l_id] = []
             payments_by_loan[l_id].append(pm)
 
-        # 4. Calculate interest summaries and aggregates
-        summary = calculate_party_summary(loans, payments_by_loan)
+        # 4. Calculate interest summaries and aggregates chronologically
+        summary = calculate_party_summary(loans, payments_by_loan, reversals_by_loan=reversals_by_loan)
         
         # Group loans by party for details
         loans_by_party = {}
@@ -422,7 +440,8 @@ def get_user_ledger_context(user_id):
                 for l in active_p_loans:
                     l_id = l.get('id')
                     l_payments = payments_by_loan.get(l_id, [])
-                    interest = calculate_interest_for_loan(l, l_payments)
+                    l_reversals = reversals_by_loan.get(l_id, [])
+                    interest = calculate_interest_for_loan(l, l_payments, reversals=l_reversals)
                     l_rem = l.get('remaining_principal', l.get('principal', 0))
                     l_start = l.get('start_date')
                     l_start_str = l_start.strftime('%Y-%m-%d') if hasattr(l_start, 'strftime') else str(l_start)[:10]
